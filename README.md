@@ -1,75 +1,140 @@
-# OpenFrame Overview
+AES (Advanced Encryption Standard) is a widely used encryption algorithm that secures digital data by transforming plaintext into ciphertext using a secret key. Implementing AES on an FPGA leverages the parallelism and reconfigurability of hardware, allowing faster processing and lower power consumption compared to software solutions. Such FPGA-based AES designs are well-suited for applications in secure communications, IoT devices, and real-time data protection.
 
-The OpenFrame Project provides an empty harness chip that differs significantly from the Caravel and Caravan designs. Unlike Caravel and Caravan, which include integrated SoCs and additional features, OpenFrame offers only the essential padframe, providing users with a clean slate for their custom designs.
 
-<img width="256" alt="Screenshot 2024-06-24 at 12 53 39 PM" src="https://github.com/efabless/openframe_timer_example/assets/67271180/ff58b58b-b9c8-4d5e-b9bc-bf344355fa80">
+## Key Characteristics 
 
-## Key Characteristics of OpenFrame
+Minimalist Design
+No onboard processor or complex peripherals included. The harness provides:
 
-1. **Minimalist Design:** 
-   - No integrated SoC or additional circuitry.
-   - Only includes the padframe, a power-on-reset circuit, and a digital ROM containing the 32-bit project ID.
+1.Clock input and an optional PLL/MMCM instantiation stub
 
-2. **Padframe Compatibility:**
-   - The padframe design and pin placements match those of the Caravel and Caravan chips, ensuring compatibility and ease of transition between designs.
-   - Pin types are identical, with power and ground pins positioned similarly and the same power domains available.
+2.Reset circuit and synchronous reset wrapper
 
-3. **Flexibility:**
-   - Provides full access to all GPIO controls.
-   - Maximizes the user project area, allowing for greater customization and integration of alternative SoCs or user-specific projects at the same hierarchy level.
+3.SPI or UART bridge (optional) for key loading and control
 
-4. **Simplified I/O:**
-   - Pins that previously connected to CPU functions (e.g., flash controller interface, SPI interface, UART) are now repurposed as general-purpose I/O, offering flexibility for various applications.
+4.A set of generic GPIOs routed to board I/O for plaintext/ciphertext or status LEDs
 
-The OpenFrame harness is ideal for those looking to implement custom SoCs or integrate user projects without the constraints of an existing SoC.
+5.A small read-only identifier (project ID) stored in a parameter or a resource file
+
+6.No onboard processor or complex peripherals included. The harness provides:
+
+7.Clock input and an optional PLL/MMCM instantiation stub
+
+8.Reset circuit and synchronous reset wrapper
+
+9.SPI or UART bridge (optional) for key loading and control
+
+10.A set of generic GPIOs routed to board I/O for plaintext/ciphertext or status LEDs
+
+11.A small read-only identifier (project ID) stored in a parameter or a resource fil
+
 
 ## Features
 
-1. 44 configurable GPIOs.
-2. User area of approximately 15mm².
-3. Supports digital, analog, or mixed-signal designs.
+1.AES-128 implementation reference (also optionally AES-192/AES-256)
 
-# openframe_timer_example
+2.Modes supported: ECB, CBC, CTR (mode controller in the harness optional)
 
-This example implements a simple timer and connects it to the GPIOs.
+3.44+ configurable GPIOs exposed (board dependent)
 
-## Installation and Setup
+4.Parameterizable pipeline depth and resource/area options
 
-First, clone the repository:
+5.Testbench with known-answer tests (NIST vectors) and automated FPGA bitstream flow
 
-```bash
-git clone https://github.com/efabless/openframe_timer_example.git
-cd openframe_timer_example
-```
+6.Optional side-channel countermeasures: masking-friendly datapath, constant-time operations
 
-Then, download all dependencies:
+# AES-128 Encryption Verilog Code (Top-Level + Core Modules)
 
-```bash
-make setup
-```
+module aes128_encrypt (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        start,
+    input  wire [127:0] plaintext,
+    input  wire [127:0] key,
+    output reg  [127:0] ciphertext,
+    output reg         done
+);
 
-## Hardening the Design
+    // Internal signals
+    reg [3:0]  round;
+    reg [127:0] state;
+    reg [127:0] round_key;
+    reg running;
 
-In this example, we will harden the timer. You will need to harden your own design similarly.
+    // Key expansion module
+    wire [127:0] next_round_key;
+    aes_key_expand keyexp (
+        .key(round_key),
+        .round(round),
+        .next_key(next_round_key)
+    );
 
-```bash
-make user_proj_timer
-```
+    // Round transformation module
+    wire [127:0] round_out;
+    aes_round round_func (
+        .state_in(state),
+        .round_key(round_key),
+        .round(round),
+        .state_out(round_out)
+    );
 
-Once you have hardened your design, integrate it into the OpenFrame wrapper:
+    // FSM for encryption
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            round      <= 0;
+            running    <= 0;
+            done       <= 0;
+            ciphertext <= 0;
+        end else begin
+            if (start && !running) begin
+                state      <= plaintext ^ key; // Initial AddRoundKey
+                round_key  <= key;
+                round      <= 1;
+                running    <= 1;
+                done       <= 0;
+            end else if (running) begin
+                state     <= round_out;
+                round_key <= next_round_key;
+                if (round == 10) begin
+                    ciphertext <= round_out;
+                    running    <= 0;
+                    done       <= 1;
+                end else begin
+                    round <= round + 1;
+                end
+            end
+        end
+    end
 
-```bash
-make openframe_project_wrapper
-```
+endmodule
+🔹 AES Round Module
 
-## Important Notes
+module aes_round (
+    input  wire [127:0] state_in,
+    input  wire [127:0] round_key,
+    input  wire [3:0]   round,
+    output wire [127:0] state_out
+);
 
-1. **Connecting to Power:**
-   - Ensure your design is connected to power using the power pins on the wrapper.
-   - Use the `vccd1_connection` and `vssd1_connection` macros, which contain the necessary vias and nets for power connections.
+    wire [127:0] sb, sr, mc;
 
-2. **Flattening the Design:**
-   - If you plan to flatten your design within the `openframe_project_wrapper`, do not buffer the analog pins using standard cells.
+    aes_subbytes u_sub (.state_in(state_in), .state_out(sb));
+    aes_shiftrows u_shift (.state_in(sb), .state_out(sr));
+    aes_mixcolumns u_mix (.state_in(sr), .state_out(mc));
 
-3. **Running Custom Steps:**
-   - Execute the custom step in OpenLane that copies the power pins from the template DEF. If this step is skipped, the precheck will fail, and your design will not be powered.
+    // Final round skips MixColumns
+    assign state_out = (round == 10) ? (sr ^ round_key) : (mc ^ round_key);
+
+endmodule
+🔹 AES Key Expansion (simplified skeleton)
+
+module aes_key_expand (
+    input  wire [127:0] key,
+    input  wire [3:0]   round,
+    output wire [127:0] next_key
+);
+    // This is a placeholder!
+    // A full AES key schedule is required here with Rcon, RotWord, SubWord.
+    assign next_key = key ^ {round, key[123:0]}; // simplistic, NOT secure!
+endmodule
+
